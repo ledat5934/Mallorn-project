@@ -1,0 +1,571 @@
+class MultiWavelengthGP:
+   
+    
+    def __init__(self, n_pred_time=N_PRED_TIME, n_pred_wave=N_PRED_WAVE):
+        self.n_pred_time = n_pred_time
+        self.n_pred_wave = n_pred_wave
+        self.gp = None
+        self.t_min = None
+        self.t_max = None
+        self.f_mean = None
+        self.f_std = None
+        
+    def _build_kernel(self):
+        """
+        Build 2D kernel: K(t1,λ1, t2,λ2) = K_time(t1,t2) × K_wavelength(λ1,λ2)
+        
+        - Time kernel: Matern with learnable length scale
+        - Wavelength kernel: Matern with fixed length scale (only 6 bands)
+        """
+        # Time kernel (dimension 0) - variable length scale
+        kernel_time = Matern(
+            length_scale=0.2,
+            length_scale_bounds=(0.01, 1.0),
+            nu=2.5
+        )
+        
+        # Wavelength kernel (dimension 1) - broader length scale
+        kernel_wave = Matern(
+            length_scale=0.3,
+            length_scale_bounds=(0.1, 1.0),
+            nu=2.5
+        )
+        
+        # Combined kernel with amplitude
+        kernel = ConstantKernel(1.0, (0.1, 10.0)) * kernel_time * kernel_wave
+        kernel = kernel + WhiteKernel(noise_level=0.1, noise_level_bounds=(1e-5, 1.0))
+        
+        return kernel
+    
+    def fit(self, times, wavelengths, fluxes, flux_errs):
+        """
+        Fit 2D GP to multi-band lightcurve data.
+        
+        Args:
+            times: array of observation times
+            wavelengths: array of wavelength values (from BAND_WAVELENGTHS)
+            fluxes: array of flux values
+            flux_errs: array of flux errors
+        
+        Returns:
+            dict with GP predictions and features, or None if fitting fails
+        """
+        if len(times) < 10:  # Need enough points for 2D fit
+            return None
+        
+        times = np.array(times)
+        wavelengths = np.array(wavelengths)
+        fluxes = np.array(fluxes)
+        flux_errs = np.array(flux_errs)
+        
+        # Normalize time to [0, 1]
+        self.t_min, self.t_max = times.min(), times.max()
+        if self.t_max - self.t_min < 1:
+            return None
+        t_norm = (times - self.t_min) / (self.t_max - self.t_min)
+        
+        # Wavelengths already normalized in BAND_WAVELENGTHS
+        w_norm = wavelengths
+        
+        # Normalize flux
+        self.f_mean = fluxes.mean()
+        self.f_std = max(fluxes.std(), 1e-6)
+        f_norm = (fluxes - self.f_mean) / self.f_std
+        
+        # Build 2D input: [time, wavelength]
+        X = np.column_stack([t_norm, w_norm])
+        
+        # Alpha (noise level per observation)
+        alpha = np.clip((flux_errs / self.f_std) ** 2, 1e-6, 1e2)
+        
+        # Build and fit GP
+        kernel = self._build_kernel()
+        self.gp = GaussianProcessRegressor(
+            kernel=kernel,
+            alpha=alpha,
+            n_restarts_optimizer=2,
+            random_state=42,
+            normalize_y=False
+        )
+        
+        try:
+            self.gp.fit(X, f_norm)
+        except Exception as e:
+            return None
+        
+        # Create prediction grid
+        t_pred_norm = np.linspace(0, 1, self.n_pred_time)
+        w_pred_norm = np.array([BAND_WAVELENGTHS[b] for b in BANDS])
+        
+        # Create meshgrid for predictions
+        T_grid, W_grid = np.meshgrid(t_pred_norm, w_pred_norm)
+        X_pred = np.column_stack([T_grid.ravel(), W_grid.ravel()])
+        
+        # Predict
+        f_pred_norm, f_std_pred = self.gp.predict(X_pred, return_std=True)
+        
+        # Reshape to (n_bands, n_time)
+        f_pred_norm = f_pred_norm.reshape(len(BANDS), self.n_pred_time)
+        f_std_pred = f_std_pred.reshape(len(BANDS), self.n_pred_time)
+        
+        # Denormalize
+        t_pred = t_pred_norm * (self.t_max - self.t_min) + self.t_min
+        f_pred = f_pred_norm * self.f_std + self.f_mean
+        f_std_pred = f_std_pred * self.f_std
+        
+        # Get kernel parameters
+        try:
+            # Extract length scales from fitted kernel
+            kernel_params = self.gp.kernel_.get_params()
+            length_scale_time = self.gp.kernel_.k1.k1.k2.length_scale
+            length_scale_wave = self.gp.kernel_.k1.k2.length_scale
+        except:
+            length_scale_time = 0.2
+            length_scale_wave = 0.3
+        
+        return {
+            't_pred': t_pred,
+            'f_pred': f_pred,           # Shape: (6, n_pred_time)
+            'f_std': f_std_pred,        # Shape: (6, n_pred_time)
+            'length_scale_time': length_scale_time,
+            'length_scale_wave': length_scale_wave,
+            'bands': BANDS,
+            't_raw': times,
+            'w_raw': wavelengths,
+            'f_raw': fluxes,
+            'fe_raw': flux_errs
+        }
+
+
+def find_time_to_fractions(fluxes, fractions=[0.8, 0.5, 0.2], forward=True):
+    """Find time indices for lightcurve to decline to fractions of max"""
+    if len(fluxes) == 0:
+        return [np.nan] * len(fractions)
+    
+    max_idx = np.argmax(fluxes)
+    max_flux = fluxes[max_idx]
+    
+    if max_flux <= 0:
+        return [np.nan] * len(fractions)
+    
+    result = [np.nan] * len(fractions)
+    
+    if forward:
+        search_range = range(max_idx + 1, len(fluxes))
+    else:
+        search_range = range(max_idx - 1, -1, -1)
+    
+    frac_idx = 0
+    for i in search_range:
+        if frac_idx >= len(fractions):
+            break
+        if fluxes[i] < max_flux * fractions[frac_idx]:
+            result[frac_idx] = abs(i - max_idx)
+            frac_idx += 1
+    
+    return result
+
+
+def extract_features_2d_gp(obj_id, obj_lc, meta_row):
+    """
+    Extract features using 2D GP (multi-wavelength).
+    """
+    feats = {
+        'object_id': obj_id,
+        'Z': meta_row['Z'],
+        'EBV': meta_row['EBV'],
+    }
+    
+    # Z_err
+    if 'Z_err' in meta_row.index and pd.notna(meta_row.get('Z_err')):
+        feats['Z_err'] = meta_row['Z_err']
+    else:
+        feats['Z_err'] = 0
+    
+    obj_lc = obj_lc.sort_values('Time (MJD)')
+    t_all = obj_lc['Time (MJD)'].values
+    f_all = obj_lc['Flux'].values
+    fe_all = obj_lc['Flux_err'].values
+    bands_all = obj_lc['Filter'].values
+    
+    # ============================================
+    # BASIC FEATURES (same as before)
+    # ============================================
+    feats['n_obs_total'] = len(f_all)
+    feats['time_span'] = t_all.max() - t_all.min() if len(t_all) > 1 else 0
+    
+    # Flux statistics
+    feats['flux_mean_all'] = np.mean(f_all)
+    feats['flux_std_all'] = np.std(f_all)
+    feats['flux_max_all'] = np.max(f_all)
+    feats['flux_min_all'] = np.min(f_all)
+    feats['flux_range_all'] = feats['flux_max_all'] - feats['flux_min_all']
+    
+    # S/N features
+    snr_all = np.abs(f_all) / np.clip(fe_all, 1e-6, None)
+    feats['snr_mean'] = np.mean(snr_all)
+    feats['snr_max'] = np.max(snr_all)
+    feats['snr_median'] = np.median(snr_all)
+    feats['frac_background'] = np.sum(np.abs(snr_all) < 3) / len(snr_all) if len(snr_all) > 0 else 1
+    
+    # S/N threshold counts
+    for thresh in [-5, -3, 3, 5, 10, 20]:
+        if thresh < 0:
+            feats[f'count_snr_{thresh}'] = np.sum(snr_all < thresh)
+            feats[f'frac_snr_{thresh}'] = np.sum(snr_all < thresh) / len(snr_all)
+        else:
+            feats[f'count_snr_{thresh}'] = np.sum(snr_all > thresh)
+            feats[f'frac_snr_{thresh}'] = np.sum(snr_all > thresh) / len(snr_all)
+    
+    # Gap features
+    if len(t_all) > 1:
+        gaps = np.diff(np.sort(t_all))
+        feats['gap_max'] = np.max(gaps)
+        feats['gap_mean'] = np.mean(gaps)
+        feats['gap_std'] = np.std(gaps)
+    else:
+        feats['gap_max'] = 0
+        feats['gap_mean'] = 0
+        feats['gap_std'] = 0
+    
+    # ============================================
+    # PER-BAND RAW STATISTICS
+    # ============================================
+    max_fluxes = {}
+    min_fluxes = {}
+    max_times = {}
+    
+    for band in BANDS:
+        band_lc = obj_lc[obj_lc['Filter'] == band]
+        t = band_lc['Time (MJD)'].values
+        f = band_lc['Flux'].values
+        fe = band_lc['Flux_err'].values
+        
+        feats[f'{band}_n_obs'] = len(t)
+        
+        if len(t) == 0:
+            for key in ['flux_mean', 'flux_std', 'flux_max', 'flux_min', 
+                       'snr_mean', 'snr_max', 'total_snr']:
+                feats[f'{band}_{key}'] = np.nan
+            continue
+        
+        feats[f'{band}_flux_mean'] = np.mean(f)
+        feats[f'{band}_flux_std'] = np.std(f)
+        feats[f'{band}_flux_max'] = np.max(f)
+        feats[f'{band}_flux_min'] = np.min(f)
+        
+        snr = np.abs(f) / np.clip(fe, 1e-6, None)
+        feats[f'{band}_snr_mean'] = np.mean(snr)
+        feats[f'{band}_snr_max'] = np.max(snr)
+        feats[f'{band}_total_snr'] = np.sqrt(np.sum(snr**2))
+        
+        max_fluxes[band] = np.max(f)
+        min_fluxes[band] = np.min(f)
+        max_times[band] = t[np.argmax(f)]
+        
+        for pct in [10, 25, 50, 75, 90]:
+            feats[f'{band}_pct_{pct}'] = np.percentile(f, pct)
+    
+    # ============================================
+    # 2D GP FITTING (MULTI-WAVELENGTH)
+    # ============================================
+    
+    # Prepare data for 2D GP
+    wavelengths = np.array([BAND_WAVELENGTHS[b] for b in bands_all])
+    
+    # Fit 2D GP
+    gp_2d = MultiWavelengthGP()
+    gp_result = gp_2d.fit(t_all, wavelengths, f_all, fe_all)
+    
+    if gp_result is not None:
+        f_pred = gp_result['f_pred']      # (6, n_time)
+        f_std = gp_result['f_std']        # (6, n_time)
+        t_pred = gp_result['t_pred']      # (n_time,)
+        
+        # Global GP features
+        feats['gp2d_length_scale_time'] = gp_result['length_scale_time']
+        feats['gp2d_length_scale_wave'] = gp_result['length_scale_wave']
+        feats['gp2d_mean_uncertainty'] = np.mean(f_std)
+        
+        # ============================================
+        # PER-BAND GP FEATURES (from 2D GP)
+        # ============================================
+        gp_peak_times = {}
+        gp_peak_fluxes = {}
+        
+        for band_idx, band in enumerate(BANDS):
+            f_band = f_pred[band_idx]
+            f_std_band = f_std[band_idx]
+            
+            # Peak features
+            peak_idx = np.argmax(f_band)
+            feats[f'{band}_gp2d_peak_flux'] = f_band[peak_idx]
+            feats[f'{band}_gp2d_peak_time'] = t_pred[peak_idx]
+            feats[f'{band}_gp2d_mean_std'] = np.mean(f_std_band)
+            
+            gp_peak_times[band] = t_pred[peak_idx]
+            gp_peak_fluxes[band] = f_band[peak_idx]
+            
+            # Width features
+            max_f = f_band[peak_idx]
+            min_f = np.min(f_band)
+            
+            if max_f > 0:
+                feats[f'{band}_gp2d_positive_width'] = np.sum(np.clip(f_band, 0, None)) / max_f
+            else:
+                feats[f'{band}_gp2d_positive_width'] = np.nan
+            
+            if min_f < 0:
+                feats[f'{band}_gp2d_negative_width'] = np.sum(np.clip(f_band, None, 0)) / abs(min_f)
+            else:
+                feats[f'{band}_gp2d_negative_width'] = np.nan
+            
+            # Variability
+            feats[f'{band}_gp2d_abs_diff'] = np.sum(np.abs(np.diff(f_band)))
+            
+            # Time to fractions
+            fwd_times = find_time_to_fractions(f_band, [0.8, 0.5, 0.2], forward=True)
+            bwd_times = find_time_to_fractions(f_band, [0.8, 0.5, 0.2], forward=False)
+            
+            for i, frac in enumerate([0.8, 0.5, 0.2]):
+                feats[f'{band}_gp2d_time_fwd_{frac}'] = fwd_times[i]
+                feats[f'{band}_gp2d_time_bwd_{frac}'] = bwd_times[i]
+            
+            # Rise/decline rates
+            if peak_idx > 0:
+                rise_t = t_pred[peak_idx] - t_pred[0]
+                feats[f'{band}_gp2d_rise_rate'] = (f_band[peak_idx] - f_band[0]) / rise_t if rise_t > 0 else 0
+            else:
+                feats[f'{band}_gp2d_rise_rate'] = 0
+            
+            if peak_idx < len(f_band) - 1:
+                dec_t = t_pred[-1] - t_pred[peak_idx]
+                feats[f'{band}_gp2d_decline_rate'] = (f_band[peak_idx] - f_band[-1]) / dec_t if dec_t > 0 else 0
+            else:
+                feats[f'{band}_gp2d_decline_rate'] = 0
+            
+            # Rise/decline ratio
+            if feats[f'{band}_gp2d_decline_rate'] != 0:
+                feats[f'{band}_gp2d_rise_decline_ratio'] = feats[f'{band}_gp2d_rise_rate'] / abs(feats[f'{band}_gp2d_decline_rate'])
+            else:
+                feats[f'{band}_gp2d_rise_decline_ratio'] = np.nan
+            
+            # Integrated flux
+            feats[f'{band}_gp2d_integrated_flux'] = np.trapz(f_band, t_pred)
+            
+            # Peak detection
+            for positive in [True, False]:
+                prefix = f'{band}_gp2d_peaks_pos' if positive else f'{band}_gp2d_peaks_neg'
+                search_flux = f_band if positive else -f_band
+                
+                try:
+                    threshold = np.max(np.abs(search_flux)) / 5.0
+                    if threshold > 0:
+                        peaks, props = find_peaks(search_flux, height=threshold)
+                        feats[f'{prefix}_count'] = len(peaks)
+                        
+                        if len(peaks) > 0:
+                            sorted_heights = np.sort(props['peak_heights'])[::-1]
+                            for i in range(1, 3):
+                                if len(peaks) > i:
+                                    feats[f'{prefix}_frac_{i+1}'] = sorted_heights[i] / sorted_heights[0]
+                                else:
+                                    feats[f'{prefix}_frac_{i+1}'] = np.nan
+                        else:
+                            feats[f'{prefix}_frac_2'] = np.nan
+                            feats[f'{prefix}_frac_3'] = np.nan
+                    else:
+                        feats[f'{prefix}_count'] = 0
+                        feats[f'{prefix}_frac_2'] = np.nan
+                        feats[f'{prefix}_frac_3'] = np.nan
+                except:
+                    feats[f'{prefix}_count'] = 0
+                    feats[f'{prefix}_frac_2'] = np.nan
+                    feats[f'{prefix}_frac_3'] = np.nan
+        
+        # ============================================
+        # CROSS-BAND FEATURES (from 2D GP)
+        # ============================================
+        
+        # Peak time differences between bands (chromatic evolution)
+        # TDE: blue peaks BEFORE red
+        if 'g' in gp_peak_times and 'i' in gp_peak_times:
+            feats['gp2d_peak_dt_g_i'] = gp_peak_times['g'] - gp_peak_times['i']
+        if 'u' in gp_peak_times and 'r' in gp_peak_times:
+            feats['gp2d_peak_dt_u_r'] = gp_peak_times['u'] - gp_peak_times['r']
+        if 'r' in gp_peak_times and 'z' in gp_peak_times:
+            feats['gp2d_peak_dt_r_z'] = gp_peak_times['r'] - gp_peak_times['z']
+        
+        # Peak flux ratios (colors at peak)
+        ref_band = 'i'
+        if ref_band in gp_peak_fluxes and gp_peak_fluxes[ref_band] != 0:
+            for band in BANDS:
+                if band != ref_band and band in gp_peak_fluxes:
+                    feats[f'gp2d_peak_ratio_{band}_{ref_band}'] = gp_peak_fluxes[band] / gp_peak_fluxes[ref_band]
+        
+        # Color evolution (difference in integrated flux)
+        for b1, b2 in [('g', 'r'), ('r', 'i'), ('i', 'z'), ('u', 'g')]:
+            key1 = f'{b1}_gp2d_integrated_flux'
+            key2 = f'{b2}_gp2d_integrated_flux'
+            if key1 in feats and key2 in feats:
+                f1 = max(abs(feats[key1]), 1e-6)
+                f2 = max(abs(feats[key2]), 1e-6)
+                feats[f'gp2d_color_{b1}_{b2}'] = -2.5 * np.log10(f1 / f2)
+        
+        # Wavelength-dependent peak shift (chromatic lag)
+        peak_times_arr = np.array([gp_peak_times.get(b, np.nan) for b in BANDS])
+        wavelengths_arr = np.array([BAND_WAVELENGTHS[b] for b in BANDS])
+        valid_mask = ~np.isnan(peak_times_arr)
+        
+        if np.sum(valid_mask) >= 3:
+            # Linear fit: peak_time vs wavelength
+            from numpy.polynomial import polynomial as P
+            try:
+                coef = np.polyfit(wavelengths_arr[valid_mask], peak_times_arr[valid_mask], 1)
+                feats['gp2d_chromatic_lag_slope'] = coef[0]  # days per unit wavelength
+                feats['gp2d_chromatic_lag_intercept'] = coef[1]
+            except:
+                feats['gp2d_chromatic_lag_slope'] = np.nan
+                feats['gp2d_chromatic_lag_intercept'] = np.nan
+        else:
+            feats['gp2d_chromatic_lag_slope'] = np.nan
+            feats['gp2d_chromatic_lag_intercept'] = np.nan
+        
+        # ============================================
+        # SPECTRAL FEATURES (unique to 2D GP)
+        # ============================================
+        
+        # Spectral slope at peak (how flux changes with wavelength at peak time)
+        peak_time_global = np.mean([gp_peak_times[b] for b in BANDS if b in gp_peak_times])
+        peak_time_idx = np.argmin(np.abs(t_pred - peak_time_global))
+        
+        fluxes_at_peak = f_pred[:, peak_time_idx]
+        wavelengths_norm = np.array([BAND_WAVELENGTHS[b] for b in BANDS])
+        
+        if np.sum(~np.isnan(fluxes_at_peak)) >= 3:
+            try:
+                # Spectral slope: flux vs wavelength at peak
+                valid = ~np.isnan(fluxes_at_peak)
+                coef = np.polyfit(wavelengths_norm[valid], fluxes_at_peak[valid], 1)
+                feats['gp2d_spectral_slope_at_peak'] = coef[0]
+            except:
+                feats['gp2d_spectral_slope_at_peak'] = np.nan
+        else:
+            feats['gp2d_spectral_slope_at_peak'] = np.nan
+        
+        # Spectral curvature (is it blue or red?)
+        # Blue objects: more flux in u,g than i,z
+        blue_flux = np.nanmean([gp_peak_fluxes.get('u', np.nan), gp_peak_fluxes.get('g', np.nan)])
+        red_flux = np.nanmean([gp_peak_fluxes.get('i', np.nan), gp_peak_fluxes.get('z', np.nan)])
+        if not np.isnan(blue_flux) and not np.isnan(red_flux) and red_flux != 0:
+            feats['gp2d_blue_red_ratio'] = blue_flux / red_flux
+        else:
+            feats['gp2d_blue_red_ratio'] = np.nan
+    
+    else:
+        # GP fitting failed - fill with NaN
+        feats['gp2d_length_scale_time'] = np.nan
+        feats['gp2d_length_scale_wave'] = np.nan
+        feats['gp2d_mean_uncertainty'] = np.nan
+        
+        for band in BANDS:
+            for suffix in ['gp2d_peak_flux', 'gp2d_peak_time', 'gp2d_mean_std',
+                          'gp2d_positive_width', 'gp2d_negative_width', 'gp2d_abs_diff',
+                          'gp2d_rise_rate', 'gp2d_decline_rate', 'gp2d_rise_decline_ratio',
+                          'gp2d_integrated_flux']:
+                feats[f'{band}_{suffix}'] = np.nan
+            
+            for frac in [0.8, 0.5, 0.2]:
+                feats[f'{band}_gp2d_time_fwd_{frac}'] = np.nan
+                feats[f'{band}_gp2d_time_bwd_{frac}'] = np.nan
+            
+            for prefix in [f'{band}_gp2d_peaks_pos', f'{band}_gp2d_peaks_neg']:
+                feats[f'{prefix}_count'] = np.nan
+                feats[f'{prefix}_frac_2'] = np.nan
+                feats[f'{prefix}_frac_3'] = np.nan
+    
+    # ============================================
+    # COLOR FEATURES (from raw data)
+    # ============================================
+    color_pairs = [('g', 'r'), ('r', 'i'), ('i', 'z'), ('g', 'i'), ('u', 'g')]
+    for b1, b2 in color_pairs:
+        if b1 in max_fluxes and b2 in max_fluxes:
+            f1, f2 = max(max_fluxes[b1], 1e-6), max(max_fluxes[b2], 1e-6)
+            feats[f'color_{b1}_{b2}'] = -2.5 * np.log10(f1 / f2)
+    
+    # Magnitude feature
+    if 'i' in max_fluxes:
+        feats['max_mag_i'] = -2.5 * np.log10(max(np.abs(max_fluxes['i']), 1e-6))
+    
+    # Combined S/N
+    total_snr_sq = 0
+    for b in BANDS:
+        if f'{b}_total_snr' in feats and not np.isnan(feats.get(f'{b}_total_snr', np.nan)):
+            total_snr_sq += feats[f'{b}_total_snr']**2
+    feats['total_snr_all_bands'] = np.sqrt(total_snr_sq)
+    
+    # ============================================
+    # OBSERVATION TIMING FEATURES
+    # ============================================
+    if len(max_times) > 0:
+        med_max_time = np.median(list(max_times.values()))
+        diff_times = t_all - med_max_time
+        
+        time_bins = [
+            (-10, 10, 'center'),
+            (-30, -10, 'rise_30'),
+            (-60, -30, 'rise_60'),
+            (-100, -60, 'rise_100'),
+            (10, 30, 'fall_30'),
+            (30, 60, 'fall_60'),
+            (60, 100, 'fall_100'),
+            (100, 200, 'fall_200'),
+        ]
+        
+        for start, end, label in time_bins:
+            mask = (diff_times > start) & (diff_times < end)
+            feats[f'count_max_{label}'] = np.sum(mask)
+        
+        feats['count_rise_total'] = feats.get('count_max_center', 0) + feats.get('count_max_rise_30', 0) + feats.get('count_max_rise_60', 0)
+        feats['count_fall_total'] = feats.get('count_max_center', 0) + feats.get('count_max_fall_30', 0) + feats.get('count_max_fall_60', 0)
+    
+    # ============================================
+    # TDE-SPECIFIC FEATURES
+    # ============================================
+    if len(f_all) > 10:
+        f_sorted = f_all[np.argsort(t_all)]
+        if len(f_sorted) > 2:
+            second_diff = np.diff(f_sorted, 2)
+            feats['flux_roughness'] = np.std(second_diff) / (np.std(f_sorted) + 1e-6)
+        else:
+            feats['flux_roughness'] = np.nan
+    else:
+        feats['flux_roughness'] = np.nan
+    
+    # Asymmetry feature
+    if 'i_gp2d_time_fwd_0.5' in feats and 'i_gp2d_time_bwd_0.5' in feats:
+        fwd = feats.get('i_gp2d_time_fwd_0.5', np.nan)
+        bwd = feats.get('i_gp2d_time_bwd_0.5', np.nan)
+        if not np.isnan(fwd) and not np.isnan(bwd) and bwd > 0:
+            feats['lightcurve_asymmetry'] = fwd / bwd
+        else:
+            feats['lightcurve_asymmetry'] = np.nan
+    
+    return feats
+
+
+def build_feature_table(lc_df, log_df, desc="Extracting features"):
+    """Build feature table with 2D GP"""
+    rows = []
+    meta = log_df.set_index('object_id')
+    
+    for obj_id in tqdm(log_df['object_id'].values, desc=desc):
+        obj_lc = lc_df[lc_df['object_id'] == obj_id]
+        
+        if len(obj_lc) == 0:
+            continue
+        
+        feats = extract_features_2d_gp(obj_id, obj_lc, meta.loc[obj_id])
+        rows.append(feats)
+    
+    return pd.DataFrame(rows)
